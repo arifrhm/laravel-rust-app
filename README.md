@@ -17,6 +17,28 @@ Laravel for Rust is a full-stack web framework built for ambitious applications.
 
 Laravel is accessible, powerful, and provides tools required for large, robust applications.
 
+## Laravel PHP vs Laravel Rust Benchmark
+
+This repository includes a side-by-side implementation of the most common real-world Laravel API workloads in both **Laravel Rust** (`src/`) and **Laravel PHP** (`benchmarks/laravel-php/`), backed by PostgreSQL 16 and Redis 8:
+
+1. **JSON Ping (Router Baseline)** — `GET /api/ping`
+2. **Paginated Feed + Eager Loading + `with_count`** — `GET /api/posts?page=1&per_page=15`
+3. **Single Post + Nested `user` & `comments`** — `GET /api/posts/500`
+4. **Redis Cache Hit (`Cache::remember`)** — `GET /api/posts/cached`
+5. **Validated DB Write (`exists` rule + `INSERT`)** — `POST /api/posts`
+6. **Auth Lookup + Bcrypt (`cost=12`) Verification** — `POST /api/auth/verify`
+
+| Use Case | Laravel PHP RPS | Laravel Rust RPS | Speedup |
+| --- | ---: | ---: | ---: |
+| 1. JSON Ping (Router Baseline) | 3,794.9 | 79,425.2 | **20.93x** |
+| 2. Paginated Feed + Eager Load + `with_count` | 588.5 | 11,300.5 | **19.20x** |
+| 3. Single Post + Nested User & Comments | 622.0 | 16,501.5 | **26.53x** |
+| 4. Redis Cache Hit (`Cache::remember`) | 3,215.3 | 45,439.9 | **14.13x** |
+| 5. Validated DB Write (`POST /api/posts`) | 862.5 | 17,778.4 | **20.61x** |
+| 6. Auth Lookup + Bcrypt (`cost=12`) Verify | 28.4 | 40.2 | **1.42x** |
+
+See [benchmarks/RESULTS.md](benchmarks/RESULTS.md) for full latency percentiles (`avg`, `p50`, `p95`, `p99`) and run `./benchmarks/run.sh` to reproduce.
+
 ## Learning Laravel
 
 Laravel for Rust has extensive and thorough [documentation](https://laravel.com/rust/docs), making it a breeze to get started with the framework. If you're new to Laravel for Rust, start with the [installation guide](https://laravel.com/rust/docs/installation).
