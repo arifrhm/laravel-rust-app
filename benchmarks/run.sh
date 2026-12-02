@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="$HOME/.local/bin:$PATH"
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PHP_DIR="$ROOT_DIR/benchmarks/laravel-php"
 RESULTS_FILE="$ROOT_DIR/benchmarks/RESULTS.md"
@@ -9,7 +11,6 @@ RUST_PORT=18001
 PHP_PORT=18002
 DURATION="${BENCH_DURATION:-5s}"
 CONCURRENCY="${BENCH_CONCURRENCY:-20}"
-AUTH_CONCURRENCY="${BENCH_AUTH_CONCURRENCY:-20}"
 
 SERVER_PID=""
 
@@ -19,6 +20,8 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
         SERVER_PID=""
     fi
+    pkill -f "127.0.0.1:$PHP_PORT" 2>/dev/null || true
+    pkill -f "127.0.0.1:$RUST_PORT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -50,8 +53,21 @@ psql -U postgres -h 127.0.0.1 -d laravel_php_bench -c "ALTER TABLE posts DROP CO
 
 RUST_JSON="/tmp/oha-rust-results.json"
 PHP_JSON="/tmp/oha-php-results.json"
+RES_JSON="/tmp/resource-usage.json"
 echo "[]" > "$RUST_JSON"
 echo "[]" > "$PHP_JSON"
+echo "{}" > "$RES_JSON"
+
+sample_resources() {
+    local pattern="$1"
+    local pids
+    pids=$(pgrep -f "$pattern" | tr "\n" "," | sed "s/,$//" || true)
+    if [ -z "$pids" ]; then
+        echo "0 0.00 0.0"
+        return
+    fi
+    ps -o pid=,rss=,%cpu= -p "$pids" | awk '{rss+=$2; cpu+=$3; n++} END {printf "%d %.2f %.1f", n, rss/1024, cpu}'
+}
 
 bench_target() {
     local target_name="$1"
@@ -63,21 +79,12 @@ bench_target() {
     local conc="$7"
     local body="${8:-}"
 
-    local load_args=(-z "$DURATION" -c "$conc")
-    if [ "$target_name" = "Laravel PHP" ]; then
-        if [ "$path" = "/api/auth/verify" ]; then
-            load_args=(-n 50 -c "$conc" --disable-keepalive)
-        else
-            load_args=(-n 1000 -c "$conc" --disable-keepalive)
-        fi
-    fi
-
-    echo "==> [$target_name] $label ($method $path, ${load_args[*]})..."
+    echo "==> [$target_name] $label ($method $path, -z $DURATION -c $conc)..."
     local raw
     if [ -n "$body" ]; then
-        raw="$(oha "${load_args[@]}" --no-tui --output-format json -m "$method" -H "Content-Type: application/json" -H "Accept: application/json" -d "$body" "http://127.0.0.1:$port$path")"
+        raw="$(oha -z "$DURATION" -c "$conc" --no-tui --output-format json -m "$method" -H "Content-Type: application/json" -H "Accept: application/json" -d "$body" "http://127.0.0.1:$port$path")"
     else
-        raw="$(oha "${load_args[@]}" --no-tui --output-format json -m "$method" -H "Accept: application/json" "http://127.0.0.1:$port$path")"
+        raw="$(oha -z "$DURATION" -c "$conc" --no-tui --output-format json -m "$method" -H "Accept: application/json" "http://127.0.0.1:$port$path")"
     fi
 
     node -e '
@@ -102,6 +109,32 @@ bench_target() {
         fs.writeFileSync(file, JSON.stringify(arr, null, 2));
     ' "$label" "$method" "$path" "$raw" "$out_file"
     sleep 0.5
+}
+
+measure_footprint() {
+    local key="$1"
+    local port="$2"
+    local pattern="$3"
+
+    sleep 0.5
+    local idle under post
+    idle="$(sample_resources "$pattern")"
+    oha -z 4s -c "$CONCURRENCY" --no-tui -H "Accept: application/json" "http://127.0.0.1:$port/api/posts?page=1&per_page=15" >/dev/null 2>&1 &
+    local opid=$!
+    sleep 2
+    under="$(sample_resources "$pattern")"
+    wait "$opid" || true
+    post="$(sample_resources "$pattern")"
+
+    node -e '
+        const fs = require("fs");
+        const file = process.argv[1];
+        const key = process.argv[2];
+        const parse = (s) => { const [procs, rss, cpu] = s.split(" "); return { procs: +procs, rssMb: +rss, cpuPct: +cpu }; };
+        const obj = JSON.parse(fs.readFileSync(file, "utf8"));
+        obj[key] = { idle: parse(process.argv[3]), underLoad: parse(process.argv[4]), postLoad: parse(process.argv[5]) };
+        fs.writeFileSync(file, JSON.stringify(obj, null, 2));
+    ' "$RES_JSON" "$key" "$idle" "$under" "$post"
 }
 
 run_suite() {
@@ -130,23 +163,25 @@ echo "==> Starting Laravel Rust (release) on 127.0.0.1:$RUST_PORT..."
 ) >/tmp/laravel-rust-bench.log 2>&1 &
 SERVER_PID=$!
 wait_for_server "http://127.0.0.1:$RUST_PORT/api/ping" "Laravel Rust"
+measure_footprint "rust" "$RUST_PORT" "laravel-rust-app serve.*$RUST_PORT"
 run_suite "Laravel Rust" "$RUST_PORT" "$RUST_JSON" "$CONCURRENCY"
 cleanup
 
-# --- Phase 2: Laravel PHP ---
+# --- Phase 2: Laravel PHP (Octane + FrankenPHP) ---
 echo "==> Flushing Redis cache..."
 redis-cli FLUSHALL >/dev/null
-echo "==> Optimizing and starting Laravel PHP (8 workers) on 127.0.0.1:$PHP_PORT..."
+echo "==> Optimizing and starting Laravel Octane (FrankenPHP, 8 workers) on 127.0.0.1:$PHP_PORT..."
 (
     cd "$PHP_DIR"
-    APP_ENV=production APP_DEBUG=false LOG_LEVEL=warning APP_URL="http://127.0.0.1:$PHP_PORT" php artisan config:cache >/dev/null
-    APP_ENV=production APP_DEBUG=false LOG_LEVEL=warning APP_URL="http://127.0.0.1:$PHP_PORT" php artisan route:cache >/dev/null
-    PHP_CLI_SERVER_WORKERS=8 APP_ENV=production APP_DEBUG=false LOG_LEVEL=warning APP_URL="http://127.0.0.1:$PHP_PORT" \
-        exec php -S 127.0.0.1:"$PHP_PORT" -t public
+    APP_ENV=production APP_DEBUG=false LOG_LEVEL=warn APP_URL="http://127.0.0.1:$PHP_PORT" php artisan config:cache >/dev/null
+    APP_ENV=production APP_DEBUG=false LOG_LEVEL=warn APP_URL="http://127.0.0.1:$PHP_PORT" php artisan route:cache >/dev/null
+    APP_ENV=production APP_DEBUG=false LOG_LEVEL=warn APP_URL="http://127.0.0.1:$PHP_PORT" \
+        exec php artisan octane:frankenphp --host=127.0.0.1 --port="$PHP_PORT" --workers=8
 ) >/tmp/laravel-php-bench.log 2>&1 &
 SERVER_PID=$!
-wait_for_server "http://127.0.0.1:$PHP_PORT/api/ping" "Laravel PHP"
-run_suite "Laravel PHP" "$PHP_PORT" "$PHP_JSON" 8
+wait_for_server "http://127.0.0.1:$PHP_PORT/api/ping" "Laravel Octane (FrankenPHP)"
+measure_footprint "php" "$PHP_PORT" "frankenphp"
+run_suite "Laravel Octane (FrankenPHP)" "$PHP_PORT" "$PHP_JSON" "$CONCURRENCY"
 cleanup
 
 echo "==> Writing $RESULTS_FILE..."
@@ -154,16 +189,17 @@ node -e '
     const fs = require("fs");
     const rustRows = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     const phpRows = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-    const outFile = process.argv[3];
+    const res = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+    const outFile = process.argv[4];
     const fmt = (n, d = 1) => Number(n).toFixed(d);
 
-    let md = `# Laravel PHP vs Laravel Rust — Benchmark Results\n\n`;
+    let md = `# Laravel Octane (PHP) vs Laravel Rust — Benchmark Results\n\n`;
     md += `- **Hardware:** Apple Silicon (macOS)\n`;
     md += `- **Laravel Rust:** \`laravel-rust v0.1.3\` (\`--release\` binary)\n`;
-    md += `- **Laravel PHP:** \`laravel/framework v13.45.0\` on PHP \`'$(php -r "echo PHP_VERSION;")'\` (\`PHP_CLI_SERVER_WORKERS=8\`, \`config:cache\`, \`route:cache\`)\n`;
+    md += `- **Laravel PHP:** \`laravel/framework v13.45.0\` + \`laravel/octane v2.26.0\` on \`FrankenPHP v1.14.0\` (PHP \`'$(php -r "echo PHP_VERSION;")'\`, 8 workers, \`config:cache\`, \`route:cache\`)\n`;
     md += `- **Database / Cache:** PostgreSQL 16 + Redis 8 (50 users, 500 posts, 2,500 comments seeded identically)\n`;
-    md += `- **Load Generator:** \`oha\` (\`z='${DURATION}'\`, \`c='${CONCURRENCY}'\` / \`c='${AUTH_CONCURRENCY}'\` for bcrypt)\n\n`;
-    md += `| Use Case | Endpoint | Laravel PHP RPS | Laravel Rust RPS | Speedup | PHP p95 (ms) | Rust p95 (ms) | PHP OK% | Rust OK% |\n`;
+    md += `- **Load Generator:** \`oha -z '${DURATION}' -c '${CONCURRENCY}'\` (symmetric HTTP/1.1 keep-alive for both)\n\n`;
+    md += `| Use Case | Endpoint | Laravel Octane RPS | Laravel Rust RPS | Speedup | Octane p95 (ms) | Rust p95 (ms) | Octane OK% | Rust OK% |\n`;
     md += `| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n`;
 
     for (let i = 0; i < rustRows.length; i++) {
@@ -174,7 +210,7 @@ node -e '
     }
 
     md += `\n## Detailed Latency Breakdown\n\n`;
-    md += `| Use Case | PHP Avg (ms) | PHP p50 (ms) | PHP p99 (ms) | Rust Avg (ms) | Rust p50 (ms) | Rust p99 (ms) |\n`;
+    md += `| Use Case | Octane Avg (ms) | Octane p50 (ms) | Octane p99 (ms) | Rust Avg (ms) | Rust p50 (ms) | Rust p99 (ms) |\n`;
     md += `| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n`;
 
     for (let i = 0; i < rustRows.length; i++) {
@@ -183,6 +219,14 @@ node -e '
         md += `| ${rust.label} | ${fmt(php.avgMs, 2)} | ${fmt(php.p50Ms, 2)} | ${fmt(php.p99Ms, 2)} | ${fmt(rust.avgMs, 2)} | ${fmt(rust.p50Ms, 2)} | ${fmt(rust.p99Ms, 2)} |\n`;
     }
 
+    md += `\n## Memory & CPU Footprint (\`GET /api/posts?page=1&per_page=15\`, \`c=${process.argv[5]}\`)\n\n`;
+    md += `| Metric | Laravel Octane (FrankenPHP) | Laravel Rust | Difference |\n`;
+    md += `| --- | ---: | ---: | ---: |\n`;
+    md += `| Idle RSS Memory | ${fmt(res.php.idle.rssMb, 2)} MB | ${fmt(res.rust.idle.rssMb, 2)} MB | **${fmt(res.php.idle.rssMb / res.rust.idle.rssMb, 2)}x** |\n`;
+    md += `| Under-Load RSS Memory | ${fmt(res.php.underLoad.rssMb, 2)} MB | ${fmt(res.rust.underLoad.rssMb, 2)} MB | **${fmt(res.php.underLoad.rssMb / res.rust.underLoad.rssMb, 2)}x** |\n`;
+    md += `| Post-Load RSS Memory | ${fmt(res.php.postLoad.rssMb, 2)} MB | ${fmt(res.rust.postLoad.rssMb, 2)} MB | **${fmt(res.php.postLoad.rssMb / res.rust.postLoad.rssMb, 2)}x** |\n`;
+    md += `| Under-Load CPU% | ${fmt(res.php.underLoad.cpuPct, 1)}% | ${fmt(res.rust.underLoad.cpuPct, 1)}% | **${fmt(res.php.underLoad.cpuPct / res.rust.underLoad.cpuPct, 2)}x** |\n`;
+
     fs.writeFileSync(outFile, md);
     console.log(md);
-' "$RUST_JSON" "$PHP_JSON" "$RESULTS_FILE"
+' "$RUST_JSON" "$PHP_JSON" "$RES_JSON" "$RESULTS_FILE" "$CONCURRENCY"
