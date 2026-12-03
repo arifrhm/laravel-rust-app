@@ -5,10 +5,12 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PHP_DIR="$ROOT_DIR/benchmarks/laravel-php"
+GO_DIR="$ROOT_DIR/benchmarks/laravel-go"
 RESULTS_FILE="$ROOT_DIR/benchmarks/RESULTS.md"
 
 RUST_PORT=18001
 PHP_PORT=18002
+GO_PORT=18003
 DURATION="${BENCH_DURATION:-5s}"
 CONCURRENCY="${BENCH_CONCURRENCY:-20}"
 
@@ -22,6 +24,7 @@ cleanup() {
     fi
     pkill -f "127.0.0.1:$PHP_PORT" 2>/dev/null || true
     pkill -f "127.0.0.1:$RUST_PORT" 2>/dev/null || true
+    pkill -f "127.0.0.1:$GO_PORT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -43,18 +46,18 @@ echo "==> Generating shared bcrypt hash for seed data..."
 BENCH_SECRET="bench-secret-123"
 BCRYPT_HASH="$(php -r "echo password_hash('$BENCH_SECRET', PASSWORD_BCRYPT, ['cost' => 12]);")"
 
-echo "==> Seeding PostgreSQL databases (laravel_rust_bench & laravel_php_bench)..."
-psql -U postgres -h 127.0.0.1 -d laravel_rust_bench -v bcrypt_hash="$BCRYPT_HASH" -f "$ROOT_DIR/benchmarks/seed.sql" >/dev/null
-psql -U postgres -h 127.0.0.1 -d laravel_php_bench -v bcrypt_hash="$BCRYPT_HASH" -f "$ROOT_DIR/benchmarks/seed.sql" >/dev/null
-
-# Ensure posts.slug allows repeated benchmark inserts without unique-violation 500s
-psql -U postgres -h 127.0.0.1 -d laravel_rust_bench -c "ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_slug_unique; ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_slug_key;" >/dev/null
-psql -U postgres -h 127.0.0.1 -d laravel_php_bench -c "ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_slug_unique; ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_slug_key;" >/dev/null
+echo "==> Seeding PostgreSQL databases (laravel_rust_bench, laravel_go_bench, laravel_php_bench)..."
+for db in laravel_rust_bench laravel_go_bench laravel_php_bench; do
+    psql -U postgres -h 127.0.0.1 -d "$db" -v bcrypt_hash="$BCRYPT_HASH" -f "$ROOT_DIR/benchmarks/seed.sql" >/dev/null
+    psql -U postgres -h 127.0.0.1 -d "$db" -c "ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_slug_unique; ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_slug_key;" >/dev/null
+done
 
 RUST_JSON="/tmp/oha-rust-results.json"
+GO_JSON="/tmp/oha-go-results.json"
 PHP_JSON="/tmp/oha-php-results.json"
 RES_JSON="/tmp/resource-usage.json"
 echo "[]" > "$RUST_JSON"
+echo "[]" > "$GO_JSON"
 echo "[]" > "$PHP_JSON"
 echo "{}" > "$RES_JSON"
 
@@ -167,7 +170,22 @@ measure_footprint "rust" "$RUST_PORT" "laravel-rust-app serve.*$RUST_PORT"
 run_suite "Laravel Rust" "$RUST_PORT" "$RUST_JSON" "$CONCURRENCY"
 cleanup
 
-# --- Phase 2: Laravel PHP (Octane + FrankenPHP) ---
+# --- Phase 2: Laravel Go ---
+echo "==> Flushing Redis cache..."
+redis-cli FLUSHALL >/dev/null
+echo "==> Starting Laravel Go on 127.0.0.1:$GO_PORT..."
+(
+    cd "$GO_DIR"
+    APP_ENV=production APP_DEBUG=false LOG_LEVEL=warn APP_URL="http://127.0.0.1:$GO_PORT" \
+        exec ./bin/laravel-go serve --host 127.0.0.1 --port "$GO_PORT"
+) >/tmp/laravel-go-bench.log 2>&1 &
+SERVER_PID=$!
+wait_for_server "http://127.0.0.1:$GO_PORT/api/ping" "Laravel Go"
+measure_footprint "go" "$GO_PORT" "laravel-go serve.*$GO_PORT"
+run_suite "Laravel Go" "$GO_PORT" "$GO_JSON" "$CONCURRENCY"
+cleanup
+
+# --- Phase 3: Laravel PHP (Octane + FrankenPHP) ---
 echo "==> Flushing Redis cache..."
 redis-cli FLUSHALL >/dev/null
 echo "==> Optimizing and starting Laravel Octane (FrankenPHP, 8 workers) on 127.0.0.1:$PHP_PORT..."
@@ -188,45 +206,48 @@ echo "==> Writing $RESULTS_FILE..."
 node -e '
     const fs = require("fs");
     const rustRows = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    const phpRows = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-    const res = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-    const outFile = process.argv[4];
+    const goRows = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    const phpRows = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+    const res = JSON.parse(fs.readFileSync(process.argv[4], "utf8"));
+    const outFile = process.argv[5];
     const fmt = (n, d = 1) => Number(n).toFixed(d);
 
-    let md = `# Laravel Octane (PHP) vs Laravel Rust — Benchmark Results\n\n`;
+    let md = `# Laravel Octane (PHP) vs Laravel Go vs Laravel Rust — Benchmark Results\n\n`;
     md += `- **Hardware:** Apple Silicon (macOS)\n`;
     md += `- **Laravel Rust:** \`laravel-rust v0.1.3\` (\`--release\` binary)\n`;
+    md += `- **Laravel Go:** \`go.laravel.com v0.1.1\` (\`go1.27.3\`, compiled binary)\n`;
     md += `- **Laravel PHP:** \`laravel/framework v13.45.0\` + \`laravel/octane v2.26.0\` on \`FrankenPHP v1.14.0\` (PHP \`'$(php -r "echo PHP_VERSION;")'\`, 8 workers, \`config:cache\`, \`route:cache\`)\n`;
     md += `- **Database / Cache:** PostgreSQL 16 + Redis 8 (50 users, 500 posts, 2,500 comments seeded identically)\n`;
-    md += `- **Load Generator:** \`oha -z '${DURATION}' -c '${CONCURRENCY}'\` (symmetric HTTP/1.1 keep-alive for both)\n\n`;
-    md += `| Use Case | Endpoint | Laravel Octane RPS | Laravel Rust RPS | Speedup | Octane p95 (ms) | Rust p95 (ms) | Octane OK% | Rust OK% |\n`;
-    md += `| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n`;
+    md += `- **Load Generator:** \`oha -z '${DURATION}' -c '${CONCURRENCY}'\` (symmetric HTTP/1.1 keep-alive for all 3)\n\n`;
+    md += `| Use Case | Octane RPS | Go RPS | Rust RPS | Octane p95 | Go p95 | Rust p95 | OK% (PHP/Go/Rust) |\n`;
+    md += `| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |\n`;
 
     for (let i = 0; i < rustRows.length; i++) {
         const rust = rustRows[i];
+        const go = goRows[i];
         const php = phpRows[i];
-        const speedup = php.rps > 0 ? (rust.rps / php.rps) : 0;
-        md += `| ${rust.label} | \`${rust.method} ${rust.path}\` | ${fmt(php.rps)} | ${fmt(rust.rps)} | **${fmt(speedup, 2)}x** | ${fmt(php.p95Ms, 2)} | ${fmt(rust.p95Ms, 2)} | ${fmt(php.successRate * 100, 1)}% | ${fmt(rust.successRate * 100, 1)}% |\n`;
+        md += `| ${rust.label} | ${fmt(php.rps)} | ${fmt(go.rps)} | ${fmt(rust.rps)} | ${fmt(php.p95Ms, 2)} ms | ${fmt(go.p95Ms, 2)} ms | ${fmt(rust.p95Ms, 2)} ms | ${fmt(php.successRate * 100, 1)}% / ${fmt(go.successRate * 100, 1)}% / ${fmt(rust.successRate * 100, 1)}% |\n`;
     }
 
-    md += `\n## Detailed Latency Breakdown\n\n`;
-    md += `| Use Case | Octane Avg (ms) | Octane p50 (ms) | Octane p99 (ms) | Rust Avg (ms) | Rust p50 (ms) | Rust p99 (ms) |\n`;
-    md += `| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n`;
+    md += `\n## Detailed Latency Breakdown (Avg / p50 / p99 in ms)\n\n`;
+    md += `| Use Case | Octane (avg / p50 / p99) | Go (avg / p50 / p99) | Rust (avg / p50 / p99) |\n`;
+    md += `| --- | --- | --- | --- |\n`;
 
     for (let i = 0; i < rustRows.length; i++) {
         const rust = rustRows[i];
+        const go = goRows[i];
         const php = phpRows[i];
-        md += `| ${rust.label} | ${fmt(php.avgMs, 2)} | ${fmt(php.p50Ms, 2)} | ${fmt(php.p99Ms, 2)} | ${fmt(rust.avgMs, 2)} | ${fmt(rust.p50Ms, 2)} | ${fmt(rust.p99Ms, 2)} |\n`;
+        md += `| ${rust.label} | ${fmt(php.avgMs, 2)} / ${fmt(php.p50Ms, 2)} / ${fmt(php.p99Ms, 2)} | ${fmt(go.avgMs, 2)} / ${fmt(go.p50Ms, 2)} / ${fmt(go.p99Ms, 2)} | ${fmt(rust.avgMs, 2)} / ${fmt(rust.p50Ms, 2)} / ${fmt(rust.p99Ms, 2)} |\n`;
     }
 
-    md += `\n## Memory & CPU Footprint (\`GET /api/posts?page=1&per_page=15\`, \`c=${process.argv[5]}\`)\n\n`;
-    md += `| Metric | Laravel Octane (FrankenPHP) | Laravel Rust | Difference |\n`;
+    md += `\n## Memory & CPU Footprint (\`GET /api/posts?page=1&per_page=15\`, \`c=${process.argv[6]}\`)\n\n`;
+    md += `| Metric | Octane (FrankenPHP, 8w) | Laravel Go (1 proc) | Laravel Rust (1 proc) |\n`;
     md += `| --- | ---: | ---: | ---: |\n`;
-    md += `| Idle RSS Memory | ${fmt(res.php.idle.rssMb, 2)} MB | ${fmt(res.rust.idle.rssMb, 2)} MB | **${fmt(res.php.idle.rssMb / res.rust.idle.rssMb, 2)}x** |\n`;
-    md += `| Under-Load RSS Memory | ${fmt(res.php.underLoad.rssMb, 2)} MB | ${fmt(res.rust.underLoad.rssMb, 2)} MB | **${fmt(res.php.underLoad.rssMb / res.rust.underLoad.rssMb, 2)}x** |\n`;
-    md += `| Post-Load RSS Memory | ${fmt(res.php.postLoad.rssMb, 2)} MB | ${fmt(res.rust.postLoad.rssMb, 2)} MB | **${fmt(res.php.postLoad.rssMb / res.rust.postLoad.rssMb, 2)}x** |\n`;
-    md += `| Under-Load CPU% | ${fmt(res.php.underLoad.cpuPct, 1)}% | ${fmt(res.rust.underLoad.cpuPct, 1)}% | **${fmt(res.php.underLoad.cpuPct / res.rust.underLoad.cpuPct, 2)}x** |\n`;
+    md += `| Idle RSS Memory | ${fmt(res.php.idle.rssMb, 2)} MB | ${fmt(res.go.idle.rssMb, 2)} MB | ${fmt(res.rust.idle.rssMb, 2)} MB |\n`;
+    md += `| Under-Load RSS Memory | ${fmt(res.php.underLoad.rssMb, 2)} MB | ${fmt(res.go.underLoad.rssMb, 2)} MB | ${fmt(res.rust.underLoad.rssMb, 2)} MB |\n`;
+    md += `| Post-Load RSS Memory | ${fmt(res.php.postLoad.rssMb, 2)} MB | ${fmt(res.go.postLoad.rssMb, 2)} MB | ${fmt(res.rust.postLoad.rssMb, 2)} MB |\n`;
+    md += `| Under-Load CPU% | ${fmt(res.php.underLoad.cpuPct, 1)}% | ${fmt(res.go.underLoad.cpuPct, 1)}% | ${fmt(res.rust.underLoad.cpuPct, 1)}% |\n`;
 
     fs.writeFileSync(outFile, md);
     console.log(md);
-' "$RUST_JSON" "$PHP_JSON" "$RES_JSON" "$RESULTS_FILE" "$CONCURRENCY"
+' "$RUST_JSON" "$GO_JSON" "$PHP_JSON" "$RES_JSON" "$RESULTS_FILE" "$CONCURRENCY"

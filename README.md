@@ -17,9 +17,9 @@ Laravel for Rust is a full-stack web framework built for ambitious applications.
 
 Laravel is accessible, powerful, and provides tools required for large, robust applications.
 
-## Laravel Octane (PHP) vs Laravel Rust Benchmark
+## Laravel Octane (PHP) vs Laravel Go vs Laravel Rust Benchmark
 
-This repository includes a side-by-side implementation of the most common real-world Laravel API workloads in both **Laravel Rust** (`src/`) and **Laravel Octane (`FrankenPHP v1.14.0`, 8 workers)** (`benchmarks/laravel-php/`), backed by PostgreSQL 16 and Redis 8 (`oha -z 5s -c 20` symmetric keep-alive):
+This repository includes a side-by-side implementation of the most common real-world Laravel API workloads in **Laravel Rust** (`src/`), **Laravel Go** (`benchmarks/laravel-go/`), and **Laravel Octane (`FrankenPHP v1.14.0`, 8 workers)** (`benchmarks/laravel-php/`), backed by PostgreSQL 16 and Redis 8 (`oha -z 5s -c 20` symmetric keep-alive):
 
 1. **JSON Ping (Router Baseline)** — `GET /api/ping`
 2. **Paginated Feed + Eager Loading + `with_count`** — `GET /api/posts?page=1&per_page=15`
@@ -28,14 +28,14 @@ This repository includes a side-by-side implementation of the most common real-w
 5. **Validated DB Write (`exists` rule + `INSERT`)** — `POST /api/posts`
 6. **Auth Lookup + Bcrypt (`cost=12`) Verification** — `POST /api/auth/verify`
 
-| Use Case | Laravel Octane RPS | Laravel Rust RPS | Speedup |
+| Use Case | Octane RPS | Go RPS | Rust RPS |
 | --- | ---: | ---: | ---: |
-| 1. JSON Ping (Router Baseline) | 10,945.1 | 93,396.4 | **8.53x** |
-| 2. Paginated Feed + Eager Load + `with_count` | 1,777.0 | 13,331.2 | **7.50x** |
-| 3. Single Post + Nested User & Comments | 3,270.5 | 20,230.8 | **6.19x** |
-| 4. Redis Cache Hit (`Cache::remember`) | 8,028.2 | 57,223.5 | **7.13x** |
-| 5. Validated DB Write (`POST /api/posts`) | 4,204.9 | 19,261.5 | **4.58x** |
-| 6. Auth Lookup + Bcrypt (`cost=12`) Verify | 37.6 | 43.0 | **1.14x** |
+| 1. JSON Ping (Router Baseline) | 9,505.0 | 77,596.9 | **90,011.4** |
+| 2. Paginated Feed + Eager Load + `with_count` | 1,386.2 | 6,780.1 | **13,592.5** |
+| 3. Single Post + Nested User & Comments | 2,191.2 | 15,153.8 | **21,320.2** |
+| 4. Redis Cache Hit (`Cache::remember`) | 5,703.4 | 32,309.2 | **56,735.2** |
+| 5. Validated DB Write (`POST /api/posts`) | 3,046.7 | 13,024.8 | **20,577.7** |
+| 6. Auth Lookup + Bcrypt (`cost=12`) Verify | 32.6 | 38.7 | **44.2** |
 
 See [benchmarks/RESULTS.md](benchmarks/RESULTS.md) for full latency percentiles (`avg`, `p50`, `p95`, `p99`), memory/CPU footprint, and run `./benchmarks/run.sh` to reproduce.
 

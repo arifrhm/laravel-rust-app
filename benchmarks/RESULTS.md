@@ -1,36 +1,37 @@
-# Laravel Octane (PHP) vs Laravel Rust — Benchmark Results
+# Laravel Octane (PHP) vs Laravel Go vs Laravel Rust — Benchmark Results
 
 - **Hardware:** Apple Silicon (macOS)
 - **Laravel Rust:** `laravel-rust v0.1.3` (`--release` binary)
+- **Laravel Go:** `go.laravel.com v0.1.1` (`go1.27.3`, compiled binary)
 - **Laravel PHP:** `laravel/framework v13.45.0` + `laravel/octane v2.26.0` on `FrankenPHP v1.14.0` (PHP `8.6.0`, 8 workers, `config:cache`, `route:cache`)
 - **Database / Cache:** PostgreSQL 16 + Redis 8 (50 users, 500 posts, 2,500 comments seeded identically)
-- **Load Generator:** `oha -z 5s -c 20` (symmetric HTTP/1.1 keep-alive for both)
+- **Load Generator:** `oha -z 5s -c 20` (symmetric HTTP/1.1 keep-alive for all 3)
 
-| Use Case | Endpoint | Laravel Octane RPS | Laravel Rust RPS | Speedup | Octane p95 (ms) | Rust p95 (ms) | Octane OK% | Rust OK% |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. JSON Ping (Router Baseline) | `GET /api/ping` | 10945.1 | 93396.4 | **8.53x** | 2.63 | 0.31 | 100.0% | 100.0% |
-| 2. Paginated Feed + Eager Load + with_count | `GET /api/posts?page=1&per_page=15` | 1777.0 | 13331.2 | **7.50x** | 14.43 | 1.91 | 100.0% | 100.0% |
-| 3. Single Post + Nested User & Comments | `GET /api/posts/500` | 3270.5 | 20230.8 | **6.19x** | 7.70 | 1.29 | 100.0% | 100.0% |
-| 4. Redis Cache Hit (Cache::remember) | `GET /api/posts/cached` | 8028.2 | 57223.5 | **7.13x** | 3.40 | 0.49 | 100.0% | 100.0% |
-| 5. Validated DB Write (POST + exists rule) | `POST /api/posts` | 4204.9 | 19261.5 | **4.58x** | 5.85 | 1.43 | 100.0% | 100.0% |
-| 6. Auth Lookup + Bcrypt (cost=12) Verify | `POST /api/auth/verify` | 37.6 | 43.0 | **1.14x** | 692.98 | 581.00 | 100.0% | 100.0% |
+| Use Case | Octane RPS | Go RPS | Rust RPS | Octane p95 | Go p95 | Rust p95 | OK% (PHP/Go/Rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 1. JSON Ping (Router Baseline) | 9505.0 | 77596.9 | 90011.4 | 2.97 ms | 0.48 ms | 0.32 ms | 100.0% / 100.0% / 100.0% |
+| 2. Paginated Feed + Eager Load + with_count | 1386.2 | 6780.1 | 13592.5 | 19.54 ms | 4.25 ms | 1.93 ms | 100.0% / 100.0% / 100.0% |
+| 3. Single Post + Nested User & Comments | 2191.2 | 15153.8 | 21320.2 | 12.77 ms | 2.03 ms | 1.16 ms | 100.0% / 100.0% / 100.0% |
+| 4. Redis Cache Hit (Cache::remember) | 5703.4 | 32309.2 | 56735.2 | 4.97 ms | 0.95 ms | 0.48 ms | 100.0% / 100.0% / 100.0% |
+| 5. Validated DB Write (POST + exists rule) | 3046.7 | 13024.8 | 20577.7 | 8.54 ms | 2.50 ms | 1.33 ms | 100.0% / 100.0% / 100.0% |
+| 6. Auth Lookup + Bcrypt (cost=12) Verify | 32.6 | 38.7 | 44.2 | 878.75 ms | 678.04 ms | 598.09 ms | 100.0% / 100.0% / 100.0% |
 
-## Detailed Latency Breakdown
+## Detailed Latency Breakdown (Avg / p50 / p99 in ms)
 
-| Use Case | Octane Avg (ms) | Octane p50 (ms) | Octane p99 (ms) | Rust Avg (ms) | Rust p50 (ms) | Rust p99 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. JSON Ping (Router Baseline) | 1.83 | 1.73 | 3.39 | 0.21 | 0.20 | 0.41 |
-| 2. Paginated Feed + Eager Load + with_count | 11.26 | 10.86 | 16.14 | 1.50 | 1.45 | 2.25 |
-| 3. Single Post + Nested User & Comments | 6.12 | 5.97 | 8.84 | 0.99 | 0.96 | 1.57 |
-| 4. Redis Cache Hit (Cache::remember) | 2.49 | 2.24 | 4.85 | 0.35 | 0.34 | 0.60 |
-| 5. Validated DB Write (POST + exists rule) | 4.76 | 4.67 | 6.76 | 1.04 | 0.93 | 2.50 |
-| 6. Auth Lookup + Bcrypt (cost=12) Verify | 559.87 | 498.88 | 714.60 | 484.45 | 479.80 | 640.61 |
+| Use Case | Octane (avg / p50 / p99) | Go (avg / p50 / p99) | Rust (avg / p50 / p99) |
+| --- | --- | --- | --- |
+| 1. JSON Ping (Router Baseline) | 2.10 / 1.98 / 3.92 | 0.26 / 0.23 / 0.72 | 0.22 / 0.20 / 0.53 |
+| 2. Paginated Feed + Eager Load + with_count | 14.45 / 14.30 / 21.77 | 2.95 / 2.85 / 5.18 | 1.47 / 1.41 / 2.40 |
+| 3. Single Post + Nested User & Comments | 9.13 / 8.39 / 38.50 | 1.32 / 1.25 / 2.47 | 0.94 / 0.92 / 1.31 |
+| 4. Redis Cache Hit (Cache::remember) | 3.51 / 3.45 / 6.52 | 0.62 / 0.59 / 1.21 | 0.35 / 0.34 / 0.59 |
+| 5. Validated DB Write (POST + exists rule) | 6.56 / 6.64 / 10.36 | 1.53 / 1.34 / 5.38 | 0.97 / 0.90 / 2.10 |
+| 6. Auth Lookup + Bcrypt (cost=12) Verify | 655.53 / 592.96 / 920.48 | 546.58 / 545.11 / 727.80 | 475.13 / 470.96 / 629.98 |
 
 ## Memory & CPU Footprint (`GET /api/posts?page=1&per_page=15`, `c=20`)
 
-| Metric | Laravel Octane (FrankenPHP) | Laravel Rust | Difference |
+| Metric | Octane (FrankenPHP, 8w) | Laravel Go (1 proc) | Laravel Rust (1 proc) |
 | --- | ---: | ---: | ---: |
-| Idle RSS Memory | 222.59 MB | 23.98 MB | **9.28x** |
-| Under-Load RSS Memory | 278.92 MB | 44.31 MB | **6.29x** |
-| Post-Load RSS Memory | 249.44 MB | 45.42 MB | **5.49x** |
-| Under-Load CPU% | 672.2% | 356.6% | **1.89x** |
+| Idle RSS Memory | 222.20 MB | 25.42 MB | 23.91 MB |
+| Under-Load RSS Memory | 269.91 MB | 44.12 MB | 41.78 MB |
+| Post-Load RSS Memory | 242.38 MB | 44.58 MB | 44.69 MB |
+| Under-Load CPU% | 685.3% | 526.1% | 365.2% |
